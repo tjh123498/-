@@ -1,0 +1,898 @@
+import csv
+import os
+import re
+import time
+import random
+from selenium import webdriver
+from selenium.webdriver.common.by import By
+from selenium.webdriver.edge.service import Service
+from selenium.webdriver.edge.options import Options
+from selenium.webdriver.support.ui import WebDriverWait
+from selenium.webdriver.support import expected_conditions as EC
+from selenium.common.exceptions import NoSuchElementException, StaleElementReferenceException, TimeoutException
+
+# ==================== 进程清理 ====================
+def cleanup_processes():
+    os.system("taskkill /F /IM msedgedriver.exe /T >nul 2>&1")
+
+# ==================== 检查页面跳转 ====================
+def check_page_redirection(driver, expected_url):
+    """检查页面是否跳转到非预期URL"""
+    current_url = driver.current_url
+    if current_url != expected_url and not current_url.startswith(expected_url):
+        return True
+    return False
+
+# ==================== 返回目标页面 ====================
+def return_to_target_page(driver, target_url, expected_url):
+    """返回目标页面"""
+    attempts = 0
+    max_attempts = 3
+    while attempts < max_attempts:
+        try:
+            driver.get(target_url)
+            time.sleep(3)
+            if expected_url == driver.current_url or driver.current_url.startswith(expected_url):
+                return True
+            else:
+                attempts += 1
+        except Exception as e:
+            attempts += 1
+    return False
+
+# ==================== 数据提取核心函数 ====================
+def extract_product_data(driver, items, seen_signatures, target_url):
+    """增强版商品数据提取函数，包含多选择器降级策略和强化去重逻辑"""
+    csv_path = os.path.abspath('taobao_hot_items.csv')
+    success_count = 0
+    
+    # 如果是第一次调用，创建CSV文件；否则追加到现有文件
+    file_mode = 'w' if len(seen_signatures) == 0 else 'a'
+    with open(csv_path, mode=file_mode, newline='', encoding='utf-8') as file:
+        writer = csv.writer(file)
+        if file_mode == 'w':
+            writer.writerow(['商品名称', '商品价格', '佣金率', '佣金', '销量', '直播价', '标签信息'])
+        
+        for index, item in enumerate(items, 1):
+            try:
+                # 检查页面跳转
+                if check_page_redirection(driver, target_url):
+                    if not return_to_target_page(driver, target_url, target_url):
+                        break
+                
+                # ==== 多选择器标题提取 ====
+                title = get_title_with_fallback(item)
+                
+                # ==== 多选择器价格提取 ====
+                price = get_price_with_fallback(item)
+                
+                # ==== 佣金率提取 ====
+                commission_rate = get_commission_rate_with_fallback(item)
+                
+                # ==== 佣金提取 ====
+                commission = get_commission_with_fallback(item)
+                
+                # ==== 销量提取 ====
+                sales = get_sales_with_fallback(item)
+                
+                # ==== 直播价提取 ====
+                live_price = get_live_price_with_fallback(item)
+                
+                # ==== 标签信息提取 ====
+                tags = extract_tags_with_fallback(item)
+                
+                # 验证数据完整性
+                if not title or title.startswith('[标题提取失败]'):
+                    continue
+                
+                # 检查关键数据是否存在
+                if price == "价格未获取" or commission_rate == "佣金率未获取":
+                    continue
+                
+                # 严格过滤：排除非商品信息
+                if should_filter_out(title, price, commission_rate, commission, sales, live_price):
+                    continue
+                
+                # 创建商品签名（标题+价格数字部分），用于更精确的去重
+                price_numeric = re.sub(r'[^\d.]', '', price)  # 提取价格数字部分
+                signature = f"{title.strip()}_{price_numeric}"  # 结合标题和价格数字
+                
+                # 检查是否已存在相同签名的商品
+                if signature in seen_signatures:
+                    continue
+                
+                # 将商品添加到已提取列表
+                product_data = [title, price, commission_rate, commission, sales, live_price, tags]
+                seen_signatures.add(signature)
+                
+                # 写入CSV
+                writer.writerow(product_data)
+                success_count += 1
+                
+            except Exception as e:
+                continue  # 出错时跳过该商品，继续下一个
+        
+    return success_count
+
+# ==== 新增：标签信息提取函数 ====
+def extract_tags_with_fallback(item):
+    """从商品元素中提取指定标签信息"""
+    # 指定的标签列表
+    target_tags = [
+        '天猫新品', '高销量', '热销爆款', '超级爆款', '直播严选', 
+        '同款低价', '高曝品', '低价引流', '高成交', '淘宝新品',
+        '全网低价','百亿补贴','淘宝秒杀'
+    ]
+    
+    # 搜索所有可能包含标签的元素
+    tag_selectors = [
+        '[class*="tag"]',      # 包含tag的类名
+        '[class*="label"]',    # 包含label的类名
+        '[class*="badge"]',    # 包含badge的类名
+        '[class*="mark"]',     # 包含mark的类名
+        '[class*="flag"]',     # 包含flag的类名
+        '[class*="hot"]',      # 包含hot的类名
+        '[class*="new"]',      # 包含new的类名
+        '[class*="sale"]',     # 包含sale的类名
+        '[class*="recommend"]', # 包含recommend的类名
+        '[class*="best"]',     # 包含best的类名
+        '[class*="popular"]',  # 包含popular的类名
+        '[class*="top"]',      # 包含top的类名
+        '[class*="featured"]', # 包含featured的类名
+        '[class*="special"]',  # 包含special的类名
+        'span', 'div', 'i', 'em', 'strong'  # 通用标签
+    ]
+    
+    found_tags = []
+    
+    # 遍历所有标签选择器
+    for selector in tag_selectors:
+        try:
+            elements = item.find_elements(By.CSS_SELECTOR, selector)
+            for elem in elements:
+                text = elem.text.strip()
+                # 检查元素文本是否包含目标标签
+                for tag in target_tags:
+                    if tag in text and tag not in found_tags:
+                        found_tags.append(tag)
+        except:
+            continue
+    
+    # 如果通过选择器未找到，尝试从整个商品文本中提取
+    if not found_tags:
+        item_text = item.text
+        for tag in target_tags:
+            if tag in item_text and tag not in found_tags:
+                found_tags.append(tag)
+    
+    # 返回找到的标签，用逗号分隔
+    return ','.join(found_tags) if found_tags else "无标签"
+
+def get_title_with_fallback(item):
+    """标题提取多选择器降级策略"""
+    selectors = [
+        '[class*="title"]',         # 包含title的类名
+        '[class*="name"]',          # 包含name的类名  
+        '[class*="text"]',          # 包含text的类名
+        'a[title]',                 # 带title属性的链接
+        'h1', 'h2', 'h3', 'h4', 'h5', 'h6',  # 标题标签
+        '.desc',                    # 描述类
+        '.detail',                  # 详情类
+        '.info',                    # 信息类
+        '.content',                 # 内容类
+        'span', 'div'               # 通用标签，但只在其他都失败时使用
+    ]
+    
+    for i, selector in enumerate(selectors):
+        try:
+            elements = item.find_elements(By.CSS_SELECTOR, selector)
+            for elem in elements:
+                text = elem.text.strip()
+                if text and len(text) > 5 and not text.startswith('¥') and not text.startswith('￥') and not re.match(r'^\d+\.?\d*$', text):  # 排除纯数字和价格
+                    # --- 新增检查：初步过滤掉类似 "加至\n17.5%" 的标题 ---
+                    if text.endswith('%') and len(text) < 20:
+                         if re.search(r'(加至|提至)\s*\d+\.?\d*%', text):
+                             continue # 跳过这个元素，尝试找更好的标题
+                    # ---
+                    return text
+        except:
+            continue
+    
+    # 终极降级：提取非价格相关的文本
+    all_text = item.text.strip()
+    lines = all_text.split('\n')
+    for line in lines:
+        clean_line = line.strip()
+        if clean_line and len(clean_line) > 8 and not clean_line.startswith('¥') and not clean_line.startswith('￥') and not re.match(r'^\d+\.?\d*$', clean_line.replace(',', '').replace('.', '')):
+             # --- 新增检查：终极降级时也过滤 ---
+             if clean_line.endswith('%') and len(clean_line) < 20:
+                 if re.search(r'(加至|提至)\s*\d+\.?\d*%', clean_line):
+                     continue
+             # ---
+             return clean_line
+    
+    return "[标题提取失败] " + all_text[:60].replace('\n', ' ') if all_text else "[无标题]"
+
+def get_price_with_fallback(item):
+    """价格提取多选择器降级策略"""
+    selectors = [
+        '[class*="price"]',         # 包含price的类名
+        '[class*="yen"]',           # 包含yen的类名
+        '[class*="money"]',         # 包含money的类名
+        'span', 'div', 'strong'     # 通用标签
+    ]
+    
+    for selector in selectors:
+        try:
+            elements = item.find_elements(By.CSS_SELECTOR, selector)
+            for elem in elements:
+                text = elem.text.strip()
+                # 查找价格模式
+                if '¥' in text or '￥' in text:
+                    price_match = re.search(r'[¥￥]\s*[\d,.\u00a0]+', text)  # 包括不间断空格
+                    if price_match:
+                        return price_match.group().strip()
+                elif re.search(r'\d+\.\d{2}', text) or re.search(r'\d+,?\d*', text):
+                    # 尝试从文本中提取数字
+                    num_matches = re.findall(r'\d+(?:[.,]\d+)*', text)
+                    if num_matches:
+                        # 选择最可能是价格的数字（通常是较大的数字）
+                        numbers = [float(n.replace(',', '')) for n in num_matches if '.' in n or len(n) >= 2]
+                        if numbers:
+                            price = max(numbers)
+                            return f"¥{price:.2f}"
+        except:
+            continue
+    
+    # 从商品文本中提取价格模式
+    text = item.text.strip()
+    price_patterns = [
+        r'[¥￥]\s*[\d,.\u00a0]+',
+        r'\d+\.\d{2}',
+        r'\d+,?\d*'
+    ]
+    
+    for pattern in price_patterns:
+        matches = re.findall(pattern, text)
+        if matches:
+            return matches[0]
+    
+    return "价格未获取"
+
+def get_commission_rate_with_fallback(item):
+    """佣金率提取多选择器降级策略"""
+    selectors = [
+        '[class*="commission"]',     # 包含commission的类名
+        '[class*="rate"]',          # 包含rate的类名
+        '[class*="ratio"]',         # 包含ratio的类名
+        '[class*="%"]',             # 包含%的类名
+        'span', 'div', 'strong'     # 通用标签
+    ]
+    
+    for selector in selectors:
+        try:
+            elements = item.find_elements(By.CSS_SELECTOR, selector)
+            for elem in elements:
+                text = elem.text.strip()
+                # 查找佣金率模式 (如 10%, 15.5% 等)
+                if '%' in text:
+                    rate_match = re.search(r'(\d+(?:\.\d+)?)\s*%', text)
+                    if rate_match:
+                        return f"{rate_match.group(1)}%"
+        except:
+            continue
+    
+    # 从商品文本中查找佣金率
+    text = item.text.strip()
+    rate_match = re.search(r'(\d+(?:\.\d+)?)\s*%', text)
+    if rate_match:
+        return f"{rate_match.group(1)}%"
+    
+    return "佣金率未获取"
+
+def get_commission_with_fallback(item):
+    """佣金提取多选择器降级策略"""
+    selectors = [
+        '[class*="commission"]',     # 包含commission的类名
+        '[class*="fee"]',           # 包含fee的类名
+        '[class*="earn"]',          # 包含earn的类名
+        'span', 'div', 'strong'     # 通用标签
+    ]
+    
+    for selector in selectors:
+        try:
+            elements = item.find_elements(By.CSS_SELECTOR, selector)
+            for elem in elements:
+                text = elem.text.strip()
+                # 查找佣金金额模式 (如 ¥5.50, 佣金5.5元等)
+                if '佣金' in text or '¥' in text:
+                    amount_match = re.search(r'[¥￥]\s*[\d,.\u00a0]+', text)
+                    if amount_match:
+                        return amount_match.group().strip()
+        except:
+            continue
+    
+    # 从商品文本中查找佣金
+    text = item.text.strip()
+    amount_match = re.search(r'[¥￥]\s*[\d,.\u00a0]+', text)
+    if amount_match:
+        return amount_match.group()
+    
+    return "佣金未获取"
+
+def get_sales_with_fallback(item):
+    """销量提取多选择器降级策略"""
+    selectors = [
+        '[class*="sales"]',         # 包含sales的类名
+        '[class*="sold"]',          # 包含sold的类名
+        '[class*="volume"]',        # 包含volume的类名
+        '[class*="num"]',           # 包含num的类名
+        'span', 'div', 'strong'     # 通用标签
+    ]
+    
+    for selector in selectors:
+        try:
+            elements = item.find_elements(By.CSS_SELECTOR, selector)
+            for elem in elements:
+                text = elem.text.strip()
+                # 查找销量模式 (如 1000+, 999人付款, 5000件等)
+                if '销量' in text or '人付款' in text or '件' in text:
+                    # 匹配数字+单位的模式
+                    sales_match = re.search(r'(\d+(?:[,.\d]*\d)?)', text)
+                    if sales_match:
+                        return sales_match.group(1).replace(',', '')
+        except:
+            continue
+    
+    # 从商品文本中查找销量
+    text = item.text.strip()
+    # 优先匹配销量相关的明确表达
+    sales_patterns = [
+        r'(?:销量|已售|累计销量)[：:]\s*(\d+(?:[,.\d]*\d)?)',
+        r'(\d+(?:[,.\d]*\d)?)\s*(?:人付款|人收货|已售|销量)',
+        r'售出(\d+(?:[,.\d]*\d)?)',
+        r'(\d+(?:[,.\d]*\d)?)\+?'
+    ]
+    
+    for pattern in sales_patterns:
+        sales_match = re.search(pattern, text)
+        if sales_match:
+            return sales_match.group(1).replace(',', '')
+    
+    # 如果没找到明确的销量信息，尝试过滤掉明显不是销量的数据（如商品型号）
+    numbers = re.findall(r'\d+', text)
+    for num in numbers:
+        # 排除过于具体的小数字（如商品型号的一部分）
+        if int(num) >= 10 and len(num) >= 2:
+            return num
+    
+    return "销量未获取"
+
+def get_live_price_with_fallback(item):
+    """直播价提取多选择器降级策略"""
+    selectors = [
+        '[class*="live"]',          # 包含live的类名
+        '[class*="zhibo"]',         # 包含直播的类名
+        '[class*="broadcast"]',     # 包含broadcast的类名
+        '[class*="realtime"]',      # 包含realtime的类名
+        'span', 'div', 'strong'     # 通用标签
+    ]
+    
+    for selector in selectors:
+        try:
+            elements = item.find_elements(By.CSS_SELECTOR, selector)
+            for elem in elements:
+                text = elem.text.strip()
+                # 查找直播价模式 (如 直播价¥99, 限时¥88等)
+                if '直播价' in text or '限时' in text or '秒杀' in text:
+                    live_price_match = re.search(r'(?:直播价|限时|秒杀|活动价)[：:]?\s*[¥￥]\s*[\d,.\u00a0]+', text, re.IGNORECASE)
+                    if live_price_match:
+                        return live_price_match.group().strip()
+        except:
+            continue
+    
+    # 从商品文本中查找直播价
+    text = item.text.strip()
+    live_price_match = re.search(r'(?:直播价|限时|秒杀|活动价)[：:]?\s*[¥￥]\s*[\d,.\u00a0]+', text, re.IGNORECASE)
+    if live_price_match:
+        return live_price_match.group().strip()
+    
+    return "直播价未获取"
+
+def should_filter_out(title, price, commission_rate, commission, sales, live_price):
+    """严格过滤非商品信息"""
+    # 检查标题是否包含非商品关键词
+    non_product_keywords = [
+        "热门榜单", "热销热推好货", "提至", "高佣好物", "权益货品精选",
+        "榜单", "推荐", "精选", "热推", "好物", "权益", "提佣", "分类", "商品分类",
+        "热卖榜单", "榜单热卖", "榜单推荐", "热推榜单", "推荐榜单", "精选榜单",
+        "高佣榜单", "权益榜单", "好物榜单", "热卖商品", "热推商品", "推荐商品",
+        "精选商品", "好物推荐", "权益推荐", "高佣推荐", "提佣推荐", "提成推荐",
+        "分成推荐", "收益推荐", "赚钱推荐", "返利推荐", "活动推荐", "限时推荐",
+        "促销推荐", "折扣推荐", "包邮推荐", "满减推荐", "领券推荐", "券后推荐",
+        "红包推荐", "补贴推荐", "福利推荐", "奖励推荐", "返现推荐", "优惠推荐",
+        "优惠券推荐", "优惠价推荐", "提成商品", "分成商品", "收益商品", "赚钱商品",
+        "返利商品", "高佣商品", "权益商品", "提佣商品", "提成榜单", "分成榜单",
+        "收益榜单", "赚钱榜单", "返利榜单", "活动榜单", "限时榜单", "促销榜单",
+        "折扣榜单", "包邮榜单", "满减榜单", "领券榜单", "券后榜单", "红包榜单",
+        "补贴榜单", "福利榜单", "奖励榜单", "返现榜单", "优惠榜单", "优惠券榜单",
+        "优惠价榜单", "商品推荐", "商品精选", "商品热推", "商品热卖", "商品榜单",
+        "商品高佣", "商品权益", "商品好物", "商品提佣", "商品提成", "商品分成",
+        "商品收益", "商品赚钱", "商品返利", "商品活动", "商品限时", "商品促销",
+        "商品折扣", "商品包邮", "商品满减", "商品领券", "商品券后", "商品券",
+        "商品红包", "商品补贴", "商品福利", "商品奖励", "商品返现", "商品优惠",
+        "商品优惠券", "商品优惠价", "权益货品", "权益商品", "权益好物", "权益推荐",
+        "好货推荐", "好货榜单", "好货分类", "权益分类", "权益榜单", "权益推荐",
+        "高佣好物", "高佣商品", "高佣榜单", "高佣推荐", "高佣分类", "高佣权益",
+        "提佣商品", "提佣榜单", "提佣推荐", "提佣分类", "提佣权益", "提佣好物",
+        "提成商品", "提成榜单", "提成推荐", "提成分类", "提成权益", "提成好物",
+        "分成商品", "分成榜单", "分成推荐", "分成分类", "分成权益", "分成好物",
+        "收益商品", "收益榜单", "收益推荐", "收益分类", "收益权益", "收益好物",
+        "赚钱商品", "赚钱榜单", "赚钱推荐", "赚钱分类", "赚钱权益", "赚钱好物",
+        "返利商品", "返利榜单", "返利推荐", "返利分类", "返利权益", "返利好物",
+        "活动商品", "活动榜单", "活动推荐", "活动分类", "活动权益", "活动好物",
+        "限时商品", "限时榜单", "限时推荐", "限时分类", "限时权益", "限时好物",
+        "促销商品", "促销榜单", "促销推荐", "促销分类", "促销权益", "促销好物",
+        "折扣商品", "折扣榜单", "折扣推荐", "折扣分类", "折扣权益", "折扣好物",
+        "包邮商品", "包邮榜单", "包邮推荐", "包邮分类", "包邮权益", "包邮好物",
+        "满减商品", "满减榜单", "满减推荐", "满减分类", "满减权益", "满减好物",
+        "领券商品", "领券榜单", "领券推荐", "领券分类", "领券权益", "领券好物",
+        "券后商品", "券后榜单", "券后推荐", "券后分类", "券后权益", "券后好物",
+        "券商品", "券榜单", "券推荐", "券分类", "券权益", "券好物",
+        "红包商品", "红包榜单", "红包推荐", "红包分类", "红包权益", "红包好物",
+        "补贴商品", "补贴榜单", "补贴推荐", "补贴分类", "补贴权益", "补贴好物",
+        "福利商品", "福利榜单", "福利推荐", "福利分类", "福利权益", "福利好物",
+        "奖励商品", "奖励榜单", "奖励推荐", "奖励分类", "奖励权益", "奖励好物",
+        "返现商品", "返现榜单", "返现推荐", "返现分类", "返现权益", "返现好物",
+        "优惠商品", "优惠榜单", "优惠推荐", "优惠分类", "优惠权益", "优惠好物",
+        "优惠券商品", "优惠券榜单", "优惠券推荐", "优惠券分类", "优惠券权益", "优惠券好物",
+        "优惠价商品", "优惠价榜单", "优惠价推荐", "优惠价分类", "优惠价权益", "优惠价好物"
+    ]
+    
+    # 检查是否包含非商品关键词（但排除商品描述中的正常词汇）
+    for keyword in non_product_keywords:
+        # 排除包含"【】"格式的商品名称（这类通常是正常商品）
+        if keyword in title and not (title.startswith('【') and '】' in title):
+            # 检查是否是纯佣金信息（如"提至20%"）
+            if re.match(r'^提至\s*\d+%', title) or re.match(r'^提成\s*\d+%', title):
+                return True
+            # 检查是否是纯佣金信息（如"佣金20%"）
+            elif re.match(r'^佣金\s*\d+%', title):
+                return True
+            # 检查是否是分类标题（不包含价格）
+            elif '¥' not in price and '￥' not in price:
+                return True
+            # 检查是否包含"榜单"、"热推"等关键词且是标题开头
+            elif keyword in title and (title.startswith(keyword) or title.startswith(keyword[:4])):
+                return True
+    
+    # --- 强化过滤逻辑 ---
+    
+    # 1. 强化：过滤掉标题以百分比结尾且非常短的情况 (例如 "加至\n17.5%")
+    stripped_title = title.strip()
+    if stripped_title.endswith('%') and len(stripped_title) < 20:
+        # 进一步检查是否符合 "加至 X%" 或 "提至 X%" 的模式
+        if re.search(r'(加至|提至)\s*\d+\.?\d*%', stripped_title):
+             return True
+
+    # 2. 强化：过滤掉标题像佣金说明的情况 (例如 "17.5%", 且价格和佣金率数字部分相同)
+    # 注意：get_price_with_fallback 返回的是带符号的价格，如 "¥17.50"
+    #       get_commission_rate_with_fallback 返回的是带%号的，如 "17.5%"
+    price_clean = re.sub(r'[^\d.]', '', price) # 提取 "17.50" -> "17.50"
+    rate_clean = re.sub(r'[^\d.]', '', commission_rate) # 提取 "17.5%" -> "17.5"
+    if price_clean and rate_clean and price_clean == rate_clean:
+        # 如果标题也非常短或就是这个数字，则极有可能是佣金说明
+        if len(stripped_title) < 20 and (stripped_title == rate_clean or stripped_title.endswith('%')):
+            return True
+
+    # 3. 强化：过滤掉标题非常短，价格和佣金看起来像同一个值的情况
+    # (即使上面的数字检查没命中，但如果标题很短，价格和佣金率数字部分接近，也可能是)
+    if len(stripped_title) < 15 and price != "价格未获取" and commission_rate != "佣金率未获取":
+         try:
+             p_val = float(price_clean) if price_clean else 0
+             r_val = float(rate_clean) if rate_clean else 0
+             # 如果价格数字和佣金率数字相等，或者价格数字等于佣金率数字乘以100（例如 17.50 和 17.5%）
+             # 并且标题很短，很可能是非商品
+             if abs(p_val - r_val) < 0.01 or (r_val > 0 and abs(p_val - (r_val * 100)) < 0.01):
+                 return True
+         except ValueError:
+             pass # 如果转换失败，跳过此检查
+    
+    # 4. 新增：强化过滤 - 当价格数字与佣金率数字相同，且标题包含"加至"等关键词
+    # 例如：标题="加至\n44%"，价格="¥44.00"，佣金率="44%" -> p_val=44.0, r_val=44.0
+    if price != "价格未获取" and commission_rate != "佣金率未获取":
+        try:
+            p_val = float(price_clean) if price_clean else 0
+            r_val = float(rate_clean) if rate_clean else 0
+            # 检查价格数字和佣金率数字是否相等（或在小数点后非常接近）
+            if abs(p_val - r_val) < 0.01:
+                # 检查标题是否包含"加至"、"提至"、"最高"、"最高可达"等关键词
+                if re.search(r'(加至|提至|最高|最高可达|最高至|提成|佣金至)', stripped_title):
+                    return True
+        except ValueError:
+            pass # 如果转换失败，跳过此检查
+    
+    # 检查是否是纯数值或特殊格式
+    if re.match(r'^\d+\.?\d*$', title.replace(' ', '').replace('\n', '')):
+        return True
+    
+    # 检查价格是否异常
+    if price == commission:
+        # 如果价格和佣金相同，很可能是佣金信息而非商品
+        return True
+    
+    # 检查标题长度是否过短（可能是分类标题而非商品）
+    if len(title.strip()) < 5:
+        return True
+    
+    # 检查标题是否是纯佣金率格式
+    if re.match(r'^\d+\.?\d*%', title):
+        return True
+    
+    # 检查标题是否是纯数字格式（但排除正常的商品型号）
+    if re.match(r'^\d+$', title.strip()) and len(title.strip()) <= 6:
+        return True
+    
+    return False
+
+def find_items_intelligently(driver):
+    """智能查找商品元素，使用多种策略"""
+    # 等待页面完全加载
+    time.sleep(3)
+    
+    # 策略1: 常见的商品容器类名
+    common_selectors = [
+        '[class*="item"]',       # 包含item的类
+        '[class*="product"]',    # 包含product的类
+        '[class*="goods"]',      # 包含goods的类
+        '[class*="list"]',       # 包含list的类
+        '[class*="card"]',       # 包含card的类
+        '.J_ItemList',           # 淘宝特定类名
+        '.items',                # 项目类名
+        '.products',             # 产品类名
+        '.goods-list',           # 商品列表类名
+        '.item-container',       # 可能的容器类名
+        '.product-item',         # 产品项类名
+        '[data-spm-anchor-id]',  # 淘宝数据属性
+        '.list-item',            # 列表项
+        '.grid-item',            # 网格项
+        '.goods-item',           # 商品项
+        '.product-card',         # 产品卡片
+        '[class*="tb-hot-item"]', # 淘宝热卖商品
+        '[class*="hot-item"]',   # 热门商品
+        '[class*="item-box"]',   # 商品盒子
+        '[class*="item-wrap"]',  # 商品包装
+        '[class*="item-content"]', # 商品内容
+        '[class*="item-main"]',  # 商品主体
+        '[class*="item-info"]',  # 商品信息
+        '[class*="item-detail"]', # 商品详情
+        '[class*="item-desc"]',  # 商品描述
+        '[class*="item-title"]', # 商品标题
+        '[class*="item-price"]', # 商品价格
+        '[class*="item-data"]',  # 商品数据
+        '[class*="item-meta"]',  # 商品元数据
+        '[class*="item-body"]',  # 商品主体
+        '[class*="item-head"]',  # 商品头部
+        '[class*="item-foot"]',  # 商品底部
+        '[class*="item-row"]',   # 商品行
+        '[class*="item-col"]',   # 商品列
+        '[class*="item-cell"]',  # 商品单元格
+        '[class*="item-wrap"]',  # 商品包装
+        '[class*="item-unit"]',  # 商品单元
+        '[class*="item-module"]', # 商品模块
+        '[class*="item-section"]', # 商品区段
+        '[class*="item-block"]', # 商品块
+        '[class*="item-element"]', # 商品元素
+        '[class*="item-part"]',  # 商品部分
+        '[class*="item-piece"]', # 商品片段
+        '[class*="item-portion"]', # 商品部分
+        '[class*="item-section"]', # 商品区段
+        '[class*="item-container"]', # 商品容器
+        '[class*="item-wrapper"]', # 商品包装器
+        '[class*="item-holder"]', # 商品持有者
+        '[class*="item-area"]',  # 商品区域
+        '[class*="item-zone"]',  # 商品区域
+        '[class*="item-space"]', # 商品空间
+        '[class*="item-field"]', # 商品字段
+        '[class*="item-place"]', # 商品位置
+        '[class*="item-position"]', # 商品位置
+        '[class*="item-location"]', # 商品位置
+        '[class*="item-spot"]',  # 商品点
+        '[class*="item-point"]', # 商品点
+        '.item',                 # 简单item类名
+        '.product',              # 简单product类名
+        '.goods',                # 简单goods类名
+        '.card',                 # 简单card类名
+        '.list',                 # 简单list类名,
+    ]
+    
+    # 尝试所有选择器
+    all_items = []
+    for selector in common_selectors:
+        try:
+            items = driver.find_elements(By.CSS_SELECTOR, selector)
+            if items:
+                # 过滤掉太小的元素（可能不是商品项）
+                filtered_items = [item for item in items if 
+                                 len(item.text.strip()) > 10 and 
+                                 item.size['height'] > 50]  # 至少50像素高
+                
+                if len(filtered_items) > 0:
+                    all_items.extend(filtered_items)
+        except Exception as e:
+            continue  # 继续尝试下一个选择器
+    
+    # 策略2: 通过文本内容推断商品
+    try:
+        all_divs = driver.find_elements(By.CSS_SELECTOR, 'div')
+        potential_items = []
+        
+        for div in all_divs:
+            text = div.text.strip()
+            # 判断是否可能是商品元素：包含价格符号或长度适中
+            if ('¥' in text or '￥' in text or len(text) > 20) and div.size['height'] > 50:
+                potential_items.append(div)
+        
+        if potential_items:
+            all_items.extend(potential_items)
+    except Exception as e:
+        pass
+    
+    # 策略3: 查找所有链接并筛选
+    try:
+        all_links = driver.find_elements(By.CSS_SELECTOR, 'a[href]')
+        potential_items = []
+        
+        for link in all_links:
+            href = link.get_attribute('href')
+            text = link.text.strip()
+            # 淘宝商品链接通常包含某些关键词
+            if any(keyword in href.lower() for keyword in ['item', 'detail', 'product']) or len(text) > 5:
+                try:
+                    parent = link.find_element(By.XPATH, './..')  # 获取父元素
+                    if parent.size['height'] > 50 and len(parent.text) > 10:
+                        potential_items.append(parent)
+                except:
+                    # 如果父元素获取失败，尝试祖父元素
+                    try:
+                        grandparent = link.find_element(By.XPATH, './../../..')
+                        if grandparent.size['height'] > 50 and len(grandparent.text) > 10:
+                            potential_items.append(grandparent)
+                    except:
+                        continue
+        
+        if potential_items:
+            unique_items = list(set(potential_items))  # 去重
+            all_items.extend(unique_items)
+    except Exception as e:
+        pass
+    
+    # 策略4: 尝试点击"加载更多"按钮（如果存在）
+    try:
+        load_more_buttons = driver.find_elements(By.XPATH, "//button[contains(text(), '加载更多') or contains(text(), '查看更多') or contains(text(), 'Load More') or contains(text(), '加载更多商品') or contains(text(), 'Show More') or contains(text(), '加载')]")
+        for button in load_more_buttons:
+            try:
+                driver.execute_script("arguments[0].click();", button)
+                time.sleep(3)  # 点击后等待内容加载
+                
+                # 点击后再次查找商品元素
+                for selector in common_selectors:
+                    try:
+                        items = driver.find_elements(By.CSS_SELECTOR, selector)
+                        if items:
+                            # 过滤掉太小的元素
+                            filtered_items = [item for item in items if 
+                                             len(item.text.strip()) > 10 and 
+                                             item.size['height'] > 50]
+                            
+                            if len(filtered_items) > 0:
+                                all_items.extend(filtered_items)
+                    except Exception as e:
+                        continue
+            except:
+                continue
+    except:
+        pass
+    
+    # 等待新内容加载
+    time.sleep(2)
+    
+    # 去重并返回最终结果
+    final_items = list(set(all_items))
+    return final_items
+
+# ==================== 元素滚动页面函数 ====================
+def scroll_page_with_element(driver, target_url):
+    """通过滚动到特定元素来滚动页面"""
+    # 首先获取所有可能的商品元素
+    items = find_items_intelligently(driver)
+    
+    if not items:
+        # 尝试滚动到页面底部
+        try:
+            driver.execute_script("window.scrollTo(0, document.body.scrollHeight);")
+            time.sleep(1)
+        except:
+            pass
+        return 0
+    
+    # 计算需要滚动的元素数量
+    scroll_count = 0
+    total_items = len(items)
+    step_size = 50  # 每次滚动到第10个、20个...元素
+    
+    # 分批滚动到元素
+    for i in range(0, total_items, step_size):
+        # 获取当前批次的最后一个元素
+        end_index = min(i + step_size - 1, total_items - 1)
+        target_element = items[end_index]
+        
+        try:
+            # 检查页面跳转
+            if check_page_redirection(driver, target_url):
+                if not return_to_target_page(driver, target_url, target_url):
+                    break
+            
+            # 滚动到目标元素
+            driver.execute_script("arguments[0].scrollIntoView({block: 'start', behavior: 'smooth'});", target_element)
+            time.sleep(0.2)  # 短暂等待，让内容加载
+            scroll_count += 1
+        except Exception as e:
+            continue
+    
+    return scroll_count
+
+# ==================== 深度挖掘页面函数 ====================
+def deep_crawl_with_scroll(driver, target_count=100):
+    """深度挖掘页面商品信息（包含元素滚动）"""
+    seen_signatures = set()  # 全局去重集合
+    target_url = "https://hot.taobao.com/hw/union/hw-alliance/tbla-items-center"
+    
+    # 导航到目标页面
+    driver.get(target_url)
+    
+    # 等待页面加载
+    wait = WebDriverWait(driver, 40)
+    wait.until(lambda d: d.execute_script("return document.readyState") == "complete")
+    
+    # 检查当前页面URL是否正确
+    current_url = driver.current_url
+    if current_url != target_url and not current_url.startswith(target_url):
+        driver.get(target_url)
+        time.sleep(3)
+    
+    # 第一次深度挖掘（不滚动）
+    items = find_items_intelligently(driver)
+    if items:
+        count = extract_product_data(driver, items, seen_signatures, target_url)
+    
+    # 如果数量还不够，尝试元素滚动页面
+    if len(seen_signatures) < target_count:
+        scroll_count = scroll_page_with_element(driver, target_url)
+        
+        # 检查页面跳转
+        if check_page_redirection(driver, target_url):
+            if not return_to_target_page(driver, target_url, target_url):
+                return len(seen_signatures)
+        
+        # 滚动后再次查找商品元素
+        items = find_items_intelligently(driver)
+        if items:
+            count = extract_product_data(driver, items, seen_signatures, target_url)
+    
+    # 如果数量仍然不够，尝试页面刷新和重新挖掘
+    attempts = 0
+    max_attempts = 3
+    while len(seen_signatures) < target_count and attempts < max_attempts:
+        attempts += 1
+        
+        # 检查页面跳转
+        if check_page_redirection(driver, target_url):
+            if not return_to_target_page(driver, target_url, target_url):
+                return len(seen_signatures)
+        
+        # 刷新页面
+        driver.refresh()
+        time.sleep(3)  # 减少等待时间
+        
+        # 等待页面加载
+        wait.until(lambda d: d.execute_script("return document.readyState") == "complete")
+        
+        # 元素滚动页面
+        scroll_count = scroll_page_with_element(driver, target_url)
+        
+        # 检查页面跳转
+        if check_page_redirection(driver, target_url):
+            if not return_to_target_page(driver, target_url, target_url):
+                return len(seen_signatures)
+        
+        # 尝试点击加载更多
+        try:
+            load_more_buttons = driver.find_elements(By.XPATH, "//button[contains(text(), '加载更多') or contains(text(), '查看更多') or contains(text(), 'Load More') or contains(text(), '加载更多商品') or contains(text(), 'Show More') or contains(text(), '加载')]")
+            for button in load_more_buttons:
+                try:
+                    driver.execute_script("arguments[0].click();", button)
+                    time.sleep(2)  # 减少等待时间
+                except:
+                    continue
+        except:
+            pass
+        
+        time.sleep(2)  # 减少等待时间
+        
+        # 重新查找商品元素
+        items = find_items_intelligently(driver)
+        if items:
+            count = extract_product_data(driver, items, seen_signatures, target_url)
+        else:
+            pass
+        
+        if len(seen_signatures) >= target_count:
+            break
+    
+    return len(seen_signatures)
+
+# ==================== 主逻辑 ====================
+def main():
+    driver = None
+    try:
+        cleanup_processes()
+        
+        # 浏览器配置
+        edge_options = Options()
+        edge_options.add_argument(r"user-data-dir=C:\Users\Administrator\AppData\Local\Microsoft\Edge\ManualLoginProfile")
+        edge_options.add_argument("profile-directory=Default")
+        edge_options.add_argument("--enable-unsafe-swiftshader")
+        edge_options.add_argument("--disable-gpu")
+        edge_options.add_argument("--use-gl=swiftshader")
+        edge_options.add_argument("--disable-software-rasterizer")
+        edge_options.add_argument("--remote-debugging-port=9222")
+        edge_options.add_argument("--no-sandbox")
+        edge_options.add_argument("--disable-dev-shm-usage")
+        edge_options.add_argument("user-agent=Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/129.0.0.0 Safari/537.36 Edg/129.0.0.0")
+        
+        # 驱动初始化
+        edge_driver_path = r'C:\Users\Administrator\Desktop\py\edgedriver_win64\msedgedriver.exe'
+        service = Service(edge_driver_path)
+        
+        driver = webdriver.Edge(service=service, options=edge_options)
+        
+        # 登录流程
+        driver.get("https://login.taobao.com/member/login.jhtml")
+        print("\n===== 请完成以下步骤 =====")
+        print("1. 在打开的浏览器中手动登录淘宝账号")
+        print("2. 确保通过所有安全验证")
+        print("3. 登录成功后请勿关闭浏览器")
+        input("完成登录后按Enter键继续爬取...")
+        
+        # 验证登录状态
+        driver.get("https://www.taobao.com")
+        try:
+            WebDriverWait(driver, 30).until(
+                EC.presence_of_element_located((By.CSS_SELECTOR, ".site-nav-user, .h"))
+            )
+        except TimeoutException:
+            print("登录失败或超时，请重新运行程序")
+            return
+        
+        # 深度挖掘页面（包含元素滚动）
+        final_count = deep_crawl_with_scroll(driver, target_count=100)
+        
+        print(f"\n爬取完成！总共获取 {final_count} 个唯一商品")
+        print(f"CSV文件已保存到: {os.path.abspath('taobao_hot_items.csv')}")
+        
+        if final_count >= 100:
+            print("✅ 成功达到100+商品目标！")
+        else:
+            print(f"⚠️  未能达到100个商品，当前数量: {final_count}")
+            print("可能原因：淘宝反爬虫机制限制或页面商品数量有限")
+        
+    except Exception as e:
+        print(f"程序发生错误: {str(e)}")
+    finally:
+        if driver:
+            driver.quit()
+        cleanup_processes()
+
+if __name__ == "__main__":
+    main()

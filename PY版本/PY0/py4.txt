@@ -1,0 +1,252 @@
+import csv
+import os
+import re
+import time
+from selenium import webdriver
+from selenium.webdriver.common.by import By
+from selenium.webdriver.edge.service import Service
+from selenium.webdriver.edge.options import Options
+from selenium.webdriver.support.ui import WebDriverWait
+from selenium.webdriver.support import expected_conditions as EC
+from selenium.common.exceptions import TimeoutException
+
+# ==================== 进程清理 ====================
+def cleanup_processes():
+    os.system("taskkill /F /IM msedgedriver.exe /T >nul 2>&1")
+
+# ==================== 数据提取核心函数 ====================
+def extract_product_data(driver, items, seen_signatures, target_url):
+    """使用精准CSS选择器提取商品信息"""
+    csv_path = os.path.abspath('taobao_hot_items.csv')
+    success_count = 0
+    
+    # 如果是第一次调用，创建CSV文件；否则追加到现有文件
+    file_mode = 'w' if len(seen_signatures) == 0 else 'a'
+    with open(csv_path, mode=file_mode, newline='', encoding='utf-8') as file:
+        writer = csv.writer(file)
+        if file_mode == 'w':
+            writer.writerow(['商品名称', '商品价格', '佣金率', '佣金', '销量', '直播价', '标签信息', '约赚'])
+        
+        for index, item in enumerate(items, 1):
+            try:
+                # === 提取商品名称 ===
+                try:
+                    title_elem = item.find_element(By.CSS_SELECTOR, '.ttd-busi-item-card-normal-title')
+                    title = title_elem.text.strip()
+                except:
+                    continue  # 如果标题提取失败，跳过该商品
+                
+                # === 提取直播价 ===
+                try:
+                    live_price_elem = item.find_element(By.CSS_SELECTOR, '.ttd-busi-item-card-normal-price-value')
+                    live_price = live_price_elem.text.strip()
+                    price = live_price  # 使用直播价作为价格
+                except:
+                    continue  # 如果直播价提取失败，跳过该商品
+                
+                # === 提取销量 ===
+                try:
+                    sales_elem = item.find_element(By.CSS_SELECTOR, '.ttd-busi-item-card-normal-sale-value-num')
+                    sales = sales_elem.text.strip()
+                except:
+                    sales = "销量未获取"
+                
+                # === 提取约赚（预估收益） ===
+                try:
+                    fee_value_elem = item.find_element(By.CSS_SELECTOR, '.ttd-busi-item-card-normal-fee-value .integral')
+                    fee_text = fee_value_elem.text.strip()
+                    # 处理“59\n.85” → “59.85”
+                    fee_parts = fee_text.split('\n')
+                    if len(fee_parts) == 2:
+                        fee_amount = fee_parts[0] + fee_parts[1]
+                    else:
+                        fee_amount = ''.join(fee_parts)
+                except:
+                    fee_amount = "约赚未获取"
+                
+                # === 提取佣金率 ===
+                try:
+                    commission_rate_elem = item.find_element(By.CSS_SELECTOR, '.ttd-busi-item-card-normal-commission-value')
+                    commission_rate = commission_rate_elem.text.strip()
+                except:
+                    commission_rate = "佣金率未获取"
+                
+                # === 提取标签信息 ===
+                try:
+                    tags = []
+                    tag_elems = item.find_elements(By.CSS_SELECTOR, '.ttd-busi-item-card-normal-tag')
+                    for tag in tag_elems:
+                        tags.append(tag.text.strip())
+                    tags_str = ','.join(tags) if tags else "无标签"
+                except:
+                    tags_str = "无标签"
+                
+                # === 计算佣金 ===
+                try:
+                    price_num = float(live_price.replace('¥', '').replace(',', ''))
+                    rate = float(commission_rate.strip('%')) / 100
+                    commission = round(price_num * rate, 2)
+                    commission = f"¥{commission}"
+                except:
+                    commission = "佣金未计算"
+                
+                # 严格过滤：排除非商品信息
+                if should_filter_out(title, price, commission_rate, commission, sales, live_price):
+                    continue
+                
+                # 创建商品签名（标题+价格数字部分），用于更精确的去重
+                price_numeric = re.sub(r'[^\d.]', '', price)  # 提取价格数字部分
+                signature = f"{title.strip()}_{price_numeric}"  # 结合标题和价格数字
+                
+                # 检查是否已存在相同签名的商品
+                if signature in seen_signatures:
+                    continue
+                
+                # 将商品添加到已提取列表
+                product_data = [title, price, commission_rate, commission, sales, live_price, tags_str, fee_amount]
+                seen_signatures.add(signature)
+                
+                # 写入CSV
+                writer.writerow(product_data)
+                success_count += 1
+                
+            except Exception as e:
+                continue  # 出错时跳过该商品，继续下一个
+        
+    return success_count
+
+def should_filter_out(title, price, commission_rate, commission, sales, live_price):
+    """严格过滤非商品信息"""
+
+    # 强化：过滤掉标题以百分比结尾且非常短的情况 (例如 "加至\n17.5%")
+    stripped_title = title.strip()
+    if stripped_title.endswith('%') and len(stripped_title) < 20:
+        # 进一步检查是否符合 "加至 X%" 或 "提至 X%" 的模式
+        if re.search(r'(加至|提至)\s*\d+\.?\d*%', stripped_title):
+             return True
+
+    # 检查标题长度是否过短（可能是分类标题而非商品）
+    if len(title.strip()) < 5:
+        return True
+    
+    return False
+
+def find_items_intelligently(driver):
+    """使用精准CSS选择器查找商品元素"""
+    # 精准查找商品容器类名
+    item_container_selector = '.ttd-busi-item-card-normal-info'
+    items = driver.find_elements(By.CSS_SELECTOR, item_container_selector)
+    
+    return items
+
+# ==================== 深度挖掘页面函数 ====================
+def deep_crawl_with_scroll(driver, target_count=100):
+    """深度挖掘页面商品信息"""
+    seen_signatures = set()  # 全局去重集合
+    target_url = "https://hot.taobao.com/hw/union/hw-alliance/tbla-items-center"
+    
+    # 导航到目标页面
+    driver.get(target_url)
+    
+    # 等待页面加载
+    wait = WebDriverWait(driver, 40)
+    wait.until(lambda d: d.execute_script("return document.readyState") == "complete")
+    
+    # 检查当前页面URL是否正确
+    current_url = driver.current_url
+    if current_url != target_url and not current_url.startswith(target_url):
+        driver.get(target_url)
+        time.sleep(3)
+    
+    # 第一次深度挖掘
+    items = find_items_intelligently(driver)
+    if items:
+        count = extract_product_data(driver, items, seen_signatures, target_url)
+    
+    # 如果数量还不够，尝试滚动加载更多
+    attempts = 0
+    max_attempts = 3
+    while len(seen_signatures) < target_count and attempts < max_attempts:
+        attempts += 1
+        
+        # 滚动到页面底部加载更多
+        driver.execute_script("window.scrollTo(0, document.body.scrollHeight);")
+        time.sleep(3)
+        
+        # 重新查找商品元素
+        items = find_items_intelligently(driver)
+        if items:
+            count = extract_product_data(driver, items, seen_signatures, target_url)
+        
+        if len(seen_signatures) >= target_count:
+            break
+    
+    return len(seen_signatures)
+
+# ==================== 主逻辑 ====================
+def main():
+    driver = None
+    try:
+        cleanup_processes()
+        
+        # 浏览器配置
+        edge_options = Options()
+        edge_options.add_argument(r"user-data-dir=C:\Users\Administrator\AppData\Local\Microsoft\Edge\ManualLoginProfile")
+        edge_options.add_argument("profile-directory=Default")
+        edge_options.add_argument("--enable-unsafe-swiftshader")
+        edge_options.add_argument("--disable-gpu")
+        edge_options.add_argument("--use-gl=swiftshader")
+        edge_options.add_argument("--disable-software-rasterizer")
+        edge_options.add_argument("--remote-debugging-port=9222")
+        edge_options.add_argument("--no-sandbox")
+        edge_options.add_argument("--disable-dev-shm-usage")
+        edge_options.add_argument("user-agent=Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/129.0.0.0 Safari/537.36 Edg/129.0.0.0")
+        
+        # 驱动初始化
+        edge_driver_path = r'C:\Users\Administrator\Desktop\py\edgedriver_win64\msedgedriver.exe'
+        service = Service(edge_driver_path)
+        
+        driver = webdriver.Edge(service=service, options=edge_options)
+        
+        # 登录流程
+        driver.get("https://login.taobao.com/member/login.jhtml")
+        print("\n===== 请完成以下步骤 =====")
+        print("1. 在打开的浏览器中手动登录淘宝账号")
+        print("2. 确保通过所有安全验证")
+        print("3. 登录成功后请勿关闭浏览器")
+        input("完成登录后按Enter键继续爬取...")
+        
+        # 验证登录状态
+        driver.get("https://www.taobao.com")
+        try:
+            WebDriverWait(driver, 30).until(
+                EC.presence_of_element_located((By.CSS_SELECTOR, ".site-nav-user, .h"))
+            )
+        except TimeoutException:
+            print("登录失败或超时，请重新运行程序")
+            return
+        
+        # 深度挖掘页面
+        final_count = deep_crawl_with_scroll(driver, target_count=100)
+        
+        print(f"\n爬取完成！总共获取 {final_count} 个唯一商品")
+        print(f"CSV文件已保存到: {os.path.abspath('taobao_hot_items.csv')}")
+        
+        if final_count >= 100:
+            print("✅ 成功达到100+商品目标！")
+        else:
+            print(f"⚠️  未能达到100个商品，当前数量: {final_count}")
+            print("可能原因：淘宝反爬虫机制限制或页面商品数量有限")
+        
+    except Exception as e:
+        print(f"程序发生错误: {str(e)}")
+    finally:
+        if driver:
+            driver.quit()
+        cleanup_processes()
+
+if __name__ == "__main__":
+    main()
+
+
+
